@@ -7,10 +7,13 @@ namespace App\MessageHandler;
 use App\Entity\SalesDocument;
 use App\Enum\SalesDocumentStatus;
 use App\Enum\SalesDocumentType;
+use App\Exception\SalesDocumentNotFound;
+use App\Exception\SalesDocumentStateConflict;
 use App\Message\Command\ApproveSalesDocument;
 use App\Notification\NotifierPort;
 use App\Repository\SalesDocumentRepository;
 use Doctrine\ORM\EntityManagerInterface;
+use Psr\Log\LoggerInterface;
 use Symfony\Component\Messenger\Attribute\AsMessageHandler;
 
 #[AsMessageHandler(bus: 'command.bus')]
@@ -20,6 +23,7 @@ final class ApproveSalesDocumentHandler
         private readonly EntityManagerInterface $entityManager,
         private readonly SalesDocumentRepository $repository,
         private readonly NotifierPort $notifier,
+        private readonly LoggerInterface $logger,
     ) {
     }
 
@@ -28,10 +32,10 @@ final class ApproveSalesDocumentHandler
         $approvedId = $this->entityManager->wrapInTransaction(function () use ($command) {
             $document = $this->repository->find($command->documentId);
             if ($document === null) {
-                throw new \RuntimeException("Document {$command->documentId} not found");
+                throw SalesDocumentNotFound::withId($command->documentId);
             }
             if ($document->getStatus() !== SalesDocumentStatus::Draft) {
-                throw new \RuntimeException('Document cannot be approved in its current status');
+                throw new SalesDocumentStateConflict('Document cannot be approved in its current status');
             }
 
             $document->setStatus(SalesDocumentStatus::Approved);
@@ -61,16 +65,23 @@ final class ApproveSalesDocumentHandler
 
         $approvedDocument = $this->repository->find($approvedId);
 
-        $this->notifier->notify(
-            $approvedDocument->getCreatedBy(),
-            "Document #{$approvedDocument->getId()} has been approved",
-        );
-        $this->notifier->notify(
-            $approvedDocument->getContractorId(),
-            "Document #{$approvedDocument->getId()} has been approved",
-        );
+        $this->notifyApproval($approvedDocument->getCreatedBy(), $approvedDocument->getId());
+        $this->notifyApproval($approvedDocument->getContractorId(), $approvedDocument->getId());
 
         return $approvedId;
+    }
+
+    private function notifyApproval(int $userId, int $documentId): void
+    {
+        try {
+            $this->notifier->notify($userId, "Document #{$documentId} has been approved");
+        } catch (\Throwable $exception) {
+            $this->logger->warning('Approval notification failed.', [
+                'documentId' => $documentId,
+                'userId' => $userId,
+                'exception' => $exception,
+            ]);
+        }
     }
 
     /**
