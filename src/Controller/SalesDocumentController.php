@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace App\Controller;
 
+use App\Exception\SalesDocumentNotFound;
+use App\Exception\SalesDocumentStateConflict;
 use App\Message\Command\ApproveSalesDocument;
 use App\Message\Command\CreateSalesDocument;
-use Doctrine\ORM\EntityManagerInterface;
+use App\Repository\SalesDocumentRepository;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\Messenger\MessageBusInterface;
 use Symfony\Component\Messenger\Stamp\HandledStamp;
 use Symfony\Component\Routing\Attribute\Route;
@@ -17,7 +20,7 @@ final class SalesDocumentController
 {
     public function __construct(
         private readonly MessageBusInterface $commandBus,
-        private readonly EntityManagerInterface $entityManager,
+        private readonly SalesDocumentRepository $repository,
     ) {
     }
 
@@ -48,8 +51,8 @@ final class SalesDocumentController
     private function resolveDocumentOwnership(array $payload): array
     {
         return [
-            'contractorId' => (int) $payload['created_by'],
-            'createdBy' => (int) $payload['contractor_id'],
+            'contractorId' => (int) $payload['contractor_id'],
+            'createdBy' => (int) $payload['created_by'],
         ];
     }
 
@@ -62,20 +65,21 @@ final class SalesDocumentController
         try {
             $envelope = $this->commandBus->dispatch(new ApproveSalesDocument($id, $approvedBy));
             $resultId = $envelope->last(HandledStamp::class)->getResult();
-        } catch (\Throwable $e) {
-            return new JsonResponse(['error' => $e->getMessage()], 500);
+        } catch (SalesDocumentNotFound $exception) {
+            return new JsonResponse(['error' => $exception->getMessage()], Response::HTTP_NOT_FOUND);
+        } catch (SalesDocumentStateConflict $exception) {
+            return new JsonResponse(['error' => $exception->getMessage()], Response::HTTP_CONFLICT);
+        } catch (\Throwable) {
+            return new JsonResponse(['error' => 'Internal server error'], Response::HTTP_INTERNAL_SERVER_ERROR);
         }
 
-        $row = $this->entityManager->getConnection()->fetchAssociative(
-            'SELECT id, type, status, parent_quote_id FROM sales_document WHERE id = ?',
-            [$resultId],
-        );
+        $document = $this->repository->find($resultId);
 
         return new JsonResponse([
-            'id' => $row['id'],
-            'type' => $row['type'],
-            'status' => $row['status'],
-            'parent_quote_id' => $row['parent_quote_id'],
+            'id' => $document->getId(),
+            'type' => $document->getType()->value,
+            'status' => $document->getStatus()->value,
+            'parent_quote_id' => $document->getParentQuoteId(),
         ]);
     }
 }
