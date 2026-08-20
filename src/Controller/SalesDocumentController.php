@@ -12,6 +12,8 @@ use App\Repository\SalesDocumentRepository;
 use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\Messenger\Exception\HandlerFailedException;
+use Symfony\Component\Messenger\Exception\WrappedExceptionsInterface;
 use Symfony\Component\Messenger\MessageBusInterface;
 use Symfony\Component\Messenger\Stamp\HandledStamp;
 use Symfony\Component\Routing\Attribute\Route;
@@ -65,12 +67,8 @@ final class SalesDocumentController
         try {
             $envelope = $this->commandBus->dispatch(new ApproveSalesDocument($id, $approvedBy));
             $resultId = $envelope->last(HandledStamp::class)->getResult();
-        } catch (SalesDocumentNotFound $exception) {
-            return new JsonResponse(['error' => $exception->getMessage()], Response::HTTP_NOT_FOUND);
-        } catch (SalesDocumentStateConflict $exception) {
-            return new JsonResponse(['error' => $exception->getMessage()], Response::HTTP_CONFLICT);
-        } catch (\Throwable) {
-            return new JsonResponse(['error' => 'Internal server error'], Response::HTTP_INTERNAL_SERVER_ERROR);
+        } catch (\Throwable $exception) {
+            return $this->mapApprovalExceptionToResponse($exception);
         }
 
         $document = $this->repository->find($resultId);
@@ -81,5 +79,40 @@ final class SalesDocumentController
             'status' => $document->getStatus()->value,
             'parent_quote_id' => $document->getParentQuoteId(),
         ]);
+    }
+
+    private function mapApprovalExceptionToResponse(\Throwable $exception): JsonResponse
+    {
+        if ($this->containsExceptionOfType($exception, SalesDocumentNotFound::class)) {
+            return new JsonResponse(['error' => $exception->getMessage()], Response::HTTP_NOT_FOUND);
+        }
+
+        if ($this->containsExceptionOfType($exception, SalesDocumentStateConflict::class)) {
+            return new JsonResponse(['error' => $exception->getMessage()], Response::HTTP_CONFLICT);
+        }
+
+        return new JsonResponse(['error' => 'Internal server error'], Response::HTTP_INTERNAL_SERVER_ERROR);
+    }
+
+    /**
+     * @param class-string<\Throwable> $type
+     */
+    private function containsExceptionOfType(\Throwable $exception, string $type): bool
+    {
+        if ($exception instanceof $type) {
+            return true;
+        }
+
+        if ($exception instanceof WrappedExceptionsInterface) {
+            foreach ($exception->getWrappedExceptions(null, true) as $wrappedException) {
+                if ($wrappedException instanceof $type) {
+                    return true;
+                }
+            }
+        }
+
+        $previous = $exception->getPrevious();
+
+        return $previous instanceof \Throwable && $this->containsExceptionOfType($previous, $type);
     }
 }
